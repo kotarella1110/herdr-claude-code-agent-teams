@@ -1,5 +1,6 @@
 mod support;
 
+use std::fs;
 use std::path::PathBuf;
 
 use support::{Sandbox, mode, stdout};
@@ -38,7 +39,13 @@ fn inside_herdr_it_starts_claude_as_a_team_lead_behind_the_tmux_shim() {
     assert!(state_dir.file_name().unwrap().to_str().unwrap().starts_with("w1_p1-"), "{lines}");
     assert_eq!(mode(&state_dir), 0o700);
     let args = value(&lines, "args");
-    assert!(args.starts_with(r#"--settings {"teammateMode":"tmux"} --append-system-prompt "#), "{args}");
+    assert!(args.starts_with(r#"--settings {"hooks":{"UserPromptSubmit":[{"hooks":[{"command":""#), "{args}");
+    assert!(
+        args.contains(
+            r#" lead-notices","type":"command"}]}]},"teammateMode":"tmux"} --append-system-prompt "#
+        ),
+        "{args}"
+    );
     assert!(args.ends_with(" --model sonnet"), "{args}");
     assert!(value(&lines, "TMUX").starts_with(&format!("{}/tmux.sock,", state_dir.display())), "{lines}");
     assert_eq!(value(&lines, "TMUX_PANE"), "%0");
@@ -97,11 +104,14 @@ fn the_lead_learns_to_spawn_named_teammates_and_where_they_start() {
     );
     assert!(!args.contains("stop it to close its pane"), "{args}");
     assert!(args.contains(" route <teammate-name> <directory>`"), "{args}");
+    assert!(
+        args.contains(" route <teammate-name> --worktree <repository> [--branch <name>] [--base <ref>]`"),
+        "{args}"
+    );
     assert!(args.contains("without that step: api."), "{args}");
-    assert_eq!(value(&own, "args"), r#"--settings {"teammateMode":"tmux"} --append-system-prompt mine"#);
-    assert_eq!(
-        value(&own_file, "args"),
-        r#"--settings {"teammateMode":"tmux"} --append-system-prompt-file /tmp/mine"#
+    assert!(value(&own, "args").ends_with(r#""teammateMode":"tmux"} --append-system-prompt mine"#));
+    assert!(
+        value(&own_file, "args").ends_with(r#""teammateMode":"tmux"} --append-system-prompt-file /tmp/mine"#)
     );
 }
 
@@ -115,4 +125,22 @@ fn the_lead_still_learns_to_name_teammates_when_its_directory_is_gone() {
     let args = value(&lines, "args");
     assert!(args.contains("--append-system-prompt You can lead an agent team"), "{lines}");
     assert!(!args.contains(" route <teammate-name>"), "{args}");
+}
+
+#[test]
+fn lead_notices_tells_the_lead_once_about_teammates_that_exited_with_an_error() {
+    let sandbox = Sandbox::new();
+    let state_dir = sandbox.root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(state_dir.join("exited"), "api\t137\n").unwrap();
+    let state = ("HERDR_CLAUDE_CODE_AGENT_TEAMS_STATE", state_dir.to_str().unwrap());
+
+    let first = sandbox.launcher_with_args(&["lead-notices"], &[state]);
+    let second = sandbox.launcher_with_args(&["lead-notices"], &[state]);
+
+    assert!(first.status.success());
+    assert!(stdout(&first).contains("api (exit status 137)"), "{}", stdout(&first));
+    assert!(second.status.success());
+    assert_eq!(stdout(&second), "");
+    assert!(!state_dir.join("exited").exists());
 }

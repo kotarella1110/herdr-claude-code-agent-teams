@@ -7,6 +7,7 @@ mod shell;
 mod sidebar;
 mod state;
 mod tmux;
+mod worktree;
 
 use std::env;
 use std::path::Path;
@@ -25,6 +26,7 @@ fn main() -> ExitCode {
         Some("edit-config") => action::edit_config(),
         Some("route") => route::register(&rest[1..]),
         Some("doctor") => doctor::run(&rest[1..]),
+        Some(launcher::LEAD_NOTICES) => launcher::notices(),
         _ => launcher::run(&rest),
     }
 }

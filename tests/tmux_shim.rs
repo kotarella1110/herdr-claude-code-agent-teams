@@ -454,3 +454,104 @@ fn concurrent_calls_keep_the_log_parseable_and_ids_unique() {
     let map = sandbox.idmap()["map"].as_object().unwrap().clone();
     assert_eq!(map.keys().filter(|id| id.starts_with('%')).count(), 13);
 }
+
+fn leader_and_worktree_teammate(sandbox_root: &std::path::Path, placeholder: &str) -> String {
+    let worktree = sandbox_root.join("wt/api");
+    fs::create_dir_all(&worktree).unwrap();
+    let worktree = fs::canonicalize(worktree).unwrap();
+    json!({
+        "next_pane": 2, "next_window": 1,
+        "map": {"%0": "w1:p1", "%1": placeholder, "@0": "w1:t1"},
+        "titles": {},
+        "routes": {"api": worktree},
+        "worktrees": {"api": {"path": worktree, "branch": "team/api", "workspace": "w2", "pane": "w2:p1"}}
+    })
+    .to_string()
+}
+
+#[test]
+fn respawn_pane_moves_a_worktree_teammate_into_its_workspace_and_closes_the_split() {
+    let sandbox = Sandbox::new();
+    sandbox.write_idmap(&leader_and_worktree_teammate(&sandbox.root, "w1:p2"));
+
+    let output = sandbox.tmux(&[
+        "respawn-pane",
+        "-k",
+        "-t",
+        "%1",
+        "--",
+        "cd /work && claude --agent-name api --team-name t",
+    ]);
+
+    assert!(output.status.success(), "{output:?}");
+    let calls = sandbox.herdr_calls();
+    assert!(calls.contains(&"pane close w1:p2".to_owned()), "{calls:?}");
+    let run = calls.iter().find(|call| call.starts_with("pane run ")).unwrap();
+    assert!(run.starts_with("pane run w2:p1 "), "{run}");
+    let body = fs::read_to_string(run.trim_start_matches("pane run w2:p1 sh ")).unwrap();
+    assert!(body.contains("wt/api && claude --agent-name api"), "{body}");
+    assert!(
+        calls.iter().any(|call| call.starts_with("pane report-metadata w2:p1 ")
+            && call.ends_with("--token branch=team/api")),
+        "{calls:?}"
+    );
+    assert_eq!(sandbox.idmap()["map"]["%1"], json!("w2:p1"));
+}
+
+#[test]
+fn respawn_pane_tells_the_user_and_the_lead_when_a_teammate_exits_with_an_error() {
+    let sandbox = Sandbox::with_idmap(LEADER_AND_TEAMMATE);
+
+    let output =
+        sandbox.tmux(&["respawn-pane", "-k", "-t", "%1", "--", "cd /work && claude --agent-name api"]);
+
+    assert!(output.status.success(), "{output:?}");
+    let run = sandbox.herdr_calls().into_iter().find(|call| call.starts_with("pane run w1:p2 ")).unwrap();
+    let body = fs::read_to_string(run.trim_start_matches("pane run w1:p2 sh ")).unwrap();
+    assert!(body.contains(&format!(">> {}/exited", sandbox.state_dir().display())), "{body}");
+    assert!(body.contains("notification show 'teammate api stopped'"), "{body}");
+}
+
+#[test]
+fn kill_pane_keeps_a_worktree_it_cannot_inspect_and_says_why() {
+    let sandbox = Sandbox::new();
+    sandbox.write_idmap(&leader_and_worktree_teammate(&sandbox.root, "w2:p1"));
+    fs::remove_dir_all(sandbox.root.join("wt/api")).unwrap();
+
+    let output = sandbox.tmux(&["kill-pane", "-t", "%1"]);
+
+    assert!(output.status.success(), "{output:?}");
+    let calls = sandbox.herdr_calls();
+    assert!(calls.contains(&"pane close w2:p1".to_owned()), "{calls:?}");
+    assert!(!calls.iter().any(|call| call.starts_with("worktree remove")), "{calls:?}");
+    assert!(
+        calls.iter().any(|call| call.starts_with("notification show kept the worktree of teammate api")),
+        "{calls:?}"
+    );
+    assert_eq!(sandbox.idmap()["worktrees"], json!({}));
+}
+
+#[test]
+fn respawn_pane_keeps_a_second_teammate_out_of_a_worktree_another_one_runs_in() {
+    let sandbox = Sandbox::new();
+    let mut idmap: serde_json::Value =
+        serde_json::from_str(&leader_and_worktree_teammate(&sandbox.root, "w2:p1")).unwrap();
+    idmap["map"]["%2"] = json!("w1:p2");
+    idmap["next_pane"] = json!(3);
+    sandbox.write_idmap(&idmap.to_string());
+
+    let output = sandbox.tmux(&[
+        "respawn-pane",
+        "-k",
+        "-t",
+        "%2",
+        "--",
+        "cd /work && claude --agent-name api-2 --team-name t",
+    ]);
+
+    assert!(output.status.success(), "{output:?}");
+    let calls = sandbox.herdr_calls();
+    assert!(calls.iter().any(|call| call.starts_with("pane run w1:p2 ")), "{calls:?}");
+    assert!(!calls.contains(&"pane close w1:p2".to_owned()), "{calls:?}");
+    assert_eq!(sandbox.idmap()["map"]["%1"], json!("w2:p1"));
+}

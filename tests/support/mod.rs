@@ -104,6 +104,10 @@ impl Sandbox {
         sandbox
     }
 
+    pub(crate) fn write_idmap(&self, idmap: &str) {
+        fs::write(self.state_dir().join("idmap.json"), idmap).unwrap();
+    }
+
     pub(crate) fn state_dir(&self) -> PathBuf {
         self.root.join("state")
     }

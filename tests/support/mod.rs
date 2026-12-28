@@ -5,6 +5,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const FAKE_HERDR: &str = r#"#!/bin/sh
@@ -90,10 +91,11 @@ impl Sandbox {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::create_dir_all(root.join("state")).unwrap();
-        write_executable(&root.join("bin/herdr"), FAKE_HERDR);
-        write_executable(&root.join("bin/claude"), FAKE_CLAUDE);
+        let fakes = fakes();
+        symlink(fakes.join("herdr"), root.join("bin/herdr")).unwrap();
+        symlink(fakes.join("claude"), root.join("bin/claude")).unwrap();
         fs::create_dir_all(root.join("real")).unwrap();
-        write_executable(&root.join("real/tmux"), FAKE_REAL_TMUX);
+        symlink(fakes.join("tmux"), root.join("real/tmux")).unwrap();
         symlink(binary(), root.join("bin/tmux")).unwrap();
         Self { root }
     }
@@ -248,6 +250,23 @@ impl Drop for Sandbox {
 
 fn binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_herdr-claude-code-agent-teams"))
+}
+
+/// Linux refuses to run a file that any process holds open for writing ("Text file busy"), and a child forked by
+/// another test thread inherits the descriptor until it execs. Writing the fakes once, before any test has spawned
+/// anything, keeps them from being written while a test runs them.
+fn fakes() -> &'static Path {
+    static FAKES: OnceLock<PathBuf> = OnceLock::new();
+    FAKES.get_or_init(|| {
+        let dir =
+            env::temp_dir().join(format!("herdr-claude-code-agent-teams-it-{}-fakes", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        write_executable(&dir.join("herdr"), FAKE_HERDR);
+        write_executable(&dir.join("claude"), FAKE_CLAUDE);
+        write_executable(&dir.join("tmux"), FAKE_REAL_TMUX);
+        dir
+    })
 }
 
 fn write_executable(path: &Path, body: &str) {

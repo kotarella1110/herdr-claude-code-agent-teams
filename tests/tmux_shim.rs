@@ -440,13 +440,20 @@ fn show_options_reports_tmux_features_as_enabled() {
 fn concurrent_calls_keep_the_log_parseable_and_ids_unique() {
     let sandbox = Sandbox::with_idmap(LEADER_ONLY);
 
-    std::thread::scope(|scope| {
-        for _ in 0..12 {
-            scope
-                .spawn(|| sandbox.tmux(&["split-window", "-t", "%0", "-P", "-F", "#{pane_id}", "--", "cat"]));
-        }
+    let outputs: Vec<_> = std::thread::scope(|scope| {
+        let splits: Vec<_> = (0..12)
+            .map(|_| {
+                scope.spawn(|| {
+                    sandbox.tmux(&["split-window", "-t", "%0", "-P", "-F", "#{pane_id}", "--", "cat"])
+                })
+            })
+            .collect();
+        splits.into_iter().map(|split| split.join().unwrap()).collect()
     });
 
+    for output in &outputs {
+        assert!(output.status.success(), "{}", stderr(output));
+    }
     let log = sandbox.calls_log();
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(lines.len(), 12);

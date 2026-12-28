@@ -91,7 +91,11 @@ fn the_lead_learns_to_spawn_named_teammates_and_where_they_start() {
     let args = value(&hinted, "args");
     assert!(args.contains("--append-system-prompt You can lead an agent team"), "{args}");
     assert!(args.contains("spawn each teammate by calling the Agent tool with a name."), "{args}");
-    assert!(args.contains("stop it to close its pane."), "{args}");
+    assert!(
+        args.contains("keep every teammate running until the user asks you to disband the team"),
+        "{args}"
+    );
+    assert!(!args.contains("stop it to close its pane"), "{args}");
     assert!(args.contains(" route <teammate-name> <directory>`"), "{args}");
     assert!(args.contains("without that step: api."), "{args}");
     assert_eq!(value(&own, "args"), r#"--settings {"teammateMode":"tmux"} --append-system-prompt mine"#);

@@ -43,7 +43,7 @@ command = "kotarella1110.claude-code-agent-teams.open"
 | `kotarella1110.claude-code-agent-teams.configure` | Opens the arguments passed to `claude` in your editor, in a popup |
 | `kotarella1110.claude-code-agent-teams.doctor` | Checks the setup and lists running leads, in a popup |
 
-Ask the lead something like "Create an agent team with at most two teammates", and the teammates appear to the right of the lead. The plugin appends a short system prompt telling the lead to spawn helpers as named teammates; without a name, Claude Code runs a helper as a background subagent that never gets a pane. A teammate stays idle in its pane after finishing a task so it can take follow-up work; the pane closes when the lead stops the teammate (the system prompt asks the lead to do so once a teammate is done, and "clean up the team" also works). A pane whose teammate fails stays open so you can read the error.
+Ask the lead something like "Create an agent team with at most two teammates", and the teammates appear to the right of the lead. The plugin appends a short system prompt telling the lead to spawn helpers as named teammates; without a name, Claude Code runs a helper as a background subagent that never gets a pane. A teammate stays idle in its pane after finishing a task so it can take follow-up work with its context intact. The system prompt asks the lead to keep teammates running until you ask it to disband the team or the session ends; the panes close when the lead stops the teammates, including when you exit the lead and choose to stop them. A pane whose teammate fails stays open so you can read the error.
 
 ### Arguments for claude
 

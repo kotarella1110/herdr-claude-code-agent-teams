@@ -22,8 +22,11 @@ const TEAM_PROMPT: &str = "You can lead an agent team whose teammates run in the
     When the user asks for an agent team or teammates, spawn each teammate by calling the Agent tool with a name. \
     An Agent call without a name starts an ordinary subagent that gets no pane and is not part of the team; \
     that is still fine for your own quick lookups, but not for a teammate. \
-    A teammate stays idle in its pane after finishing a task, so once you have its result \
-    and nothing left for it to do, stop it to close its pane.";
+    A teammate stays idle in its pane after finishing a task and keeps its context for follow-up work, \
+    so keep every teammate running until the user asks you to disband the team or the session ends; \
+    do not stop a teammate only because its current task is done. \
+    The user may also instruct a teammate directly in its pane; the teammate then sends you a message that starts with \
+    \"Direct instruction from the user:\" and later what it changed, so treat that work as requested by the user.";
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
     let error = match herdr_pane() {

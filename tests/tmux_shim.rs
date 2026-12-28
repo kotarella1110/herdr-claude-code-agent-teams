@@ -98,6 +98,28 @@ fn respawn_pane_shows_the_teammate_name_and_model_in_the_herdr_sidebar() {
 }
 
 #[test]
+fn respawn_pane_tells_a_teammate_to_share_direct_instructions_from_the_user_with_the_lead() {
+    let sandbox = Sandbox::with_idmap(LEADER_AND_TEAMMATE);
+
+    let output = sandbox.tmux(&[
+        "respawn-pane",
+        "-k",
+        "-t",
+        "%1",
+        "--",
+        r#"cd /work && env A=1 claude --agent-name api --settings '{"teammateMode":"tmux"}'"#,
+    ]);
+
+    assert!(output.status.success(), "{output:?}");
+    let run = sandbox.herdr_calls().into_iter().find(|call| call.starts_with("pane run w1:p2 ")).unwrap();
+    let body = fs::read_to_string(run.trim_start_matches("pane run w1:p2 sh ")).unwrap();
+    assert!(body.contains("cd /work && env A=1 claude --agent-name api --settings "), "{body}");
+    assert!(body.contains(r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"#), "{body}");
+    assert!(body.contains(r#""teammateMode":"tmux"}"#), "{body}");
+    assert!(body.contains("send team-lead a message with SendMessage"), "{body}");
+}
+
+#[test]
 fn respawn_pane_still_starts_the_teammate_when_herdr_rejects_the_sidebar_report() {
     let sandbox = Sandbox::with_idmap(LEADER_AND_TEAMMATE);
 

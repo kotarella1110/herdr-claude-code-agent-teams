@@ -45,6 +45,8 @@ command = "kotarella1110.claude-code-agent-teams.open"
 
 起動したリーダーに「エージェントチームを作って、teammate は 2 人まで」のように頼むと、teammate がリーダーの右側に並ぶ。名前を付けないと Claude Code は手伝い役をペインを持たない普通のサブエージェントとして動かすので、プラグインはリーダーに短いシステムプロンプトを付け、手伝い役を名前付きの teammate として起動させる。teammate は作業を終えても、文脈を持ったまま続きの依頼を受けられるようにペインで待機する。システムプロンプトで、チームの解散を頼まれるかセッションが終わるまで teammate を止めないようリーダーに伝えている。リーダーが teammate を止めるとペインは閉じる。リーダーを終えるときに teammate を止める方を選んだときも同じ。teammate が失敗したときは、原因を読めるようペインを残す。
 
+teammate のペインで直接話しかけたり、レビュー用のペインから指摘を送ったりしてもよい。プラグインは、設定が無いか JSON の設定で起動する teammate に `UserPromptSubmit` フックを付ける。Claude Code はこのフックを、ペインに打ち込んだり貼り付けたりした入力のときだけ動かし、リーダーからのメッセージでは動かさない。フックは、頼まれたことを作業の前に、変えたことを作業の後に、チームのメッセージでリーダーに伝えるよう teammate に念を押す。リーダーは、自分が頼んでいない作業も把握できる。
+
 ### claude に渡す引数
 
 `configure` アクションを実行し（キーに割り当ててもよい）、引数を 1 行で書く（例: `--model sonnet --advisor opus`）。`open` と `here` アクションはこれを `claude` に渡す。ポップアップのエディタは `$VISUAL` か `$EDITOR`、どちらもなければ `vi` を使う。
@@ -88,7 +90,7 @@ herdr のペインで `bin/herdr-claude-code-agent-teams` を直接実行して�
 
 1. 起動時に、本人だけが読める状態ディレクトリ `$XDG_STATE_HOME/herdr-claude-code-agent-teams/<サーバー>/<ペイン>-<pid>/`（`XDG_STATE_HOME` が未設定なら `~/.local/state`、権限 `0700`）を作る。`<サーバー>` は herdr のサーバーを識別する値、`<ペイン>` はペイン ID の `:` を `_` に置き換えたもの。その中の `bin/tmux` を自分自身へのシンボリックリンクにし、このディレクトリを `PATH` の先頭に置く
 2. `TMUX` を状態ディレクトリ内のソケットのパスに向け、`TMUX_PANE=%0` を設定し、`--settings '{"teammateMode":"tmux"}'` と、自分で渡していなければ teammate の起動と振り分けの指示を書いた `--append-system-prompt` を付けて `claude` を起動する
-3. Claude Code が `tmux split-window` などを呼ぶと、同じバイナリが tmux として動き、`herdr pane split` などに置き換えて tmux と同じ形式で答える
+3. Claude Code が `tmux split-window` などを呼ぶと、同じバイナリが tmux として動き、`herdr pane split` などに置き換えて tmux と同じ形式で答える。teammate を起動するときは、起動コマンドの `--settings` の JSON にそのフックを足す。もともとあるフックは残す。`--settings` が無ければ付け足す。読めない設定で起動する teammate にはフックを付けず、そのことを `calls.log` に残す
 
 ```mermaid
 flowchart LR

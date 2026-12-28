@@ -24,7 +24,9 @@ const TEAM_PROMPT: &str = "You can lead an agent team whose teammates run in the
     that is still fine for your own quick lookups, but not for a teammate. \
     A teammate stays idle in its pane after finishing a task and keeps its context for follow-up work, \
     so keep every teammate running until the user asks you to disband the team or the session ends; \
-    do not stop a teammate only because its current task is done.";
+    do not stop a teammate only because its current task is done. \
+    The user may also instruct a teammate directly in its pane; the teammate then sends you a message that starts with \
+    \"Direct instruction from the user:\" and later what it changed, so treat that work as requested by the user.";
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
     let error = match herdr_pane() {

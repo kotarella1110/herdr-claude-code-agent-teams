@@ -20,6 +20,10 @@ const GLOBAL_FLAGS: &str = "2c:CDdf:hlL:NqS:T:uUvV";
 const READ_ONLY_VERBS: [&str; 5] =
     ["show-options", "show-environment", "display-message", "list-panes", "list-sessions"];
 const NO_OP_VERBS: [&str; 4] = ["set-option", "select-layout", "resize-pane", "refresh-client"];
+const DIRECT_INSTRUCTION_REMINDER: &str = "The user typed this prompt into your pane directly; the team lead cannot see it. \
+    Before you read or change anything, send team-lead a message with SendMessage that starts with \
+    \"Direct instruction from the user:\" followed by a short summary of it. \
+    When you finish, send team-lead what you changed.";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Flags(HashMap<char, Option<String>>);
@@ -423,6 +427,14 @@ fn respawn_pane(state: &State, args: &[String]) -> Result<String> {
         }
         None => line,
     };
+    // Claude Code runs UserPromptSubmit only for text typed into the pane, not for messages from the lead,
+    // so a per-turn reminder reaches exactly the turns the lead cannot see; a system prompt alone was ignored.
+    let reminder = format!("printf '%s\\n' {}", shell::quote(DIRECT_INSTRUCTION_REMINDER));
+    let with_hook = route::with_prompt_submit_hook(&line, &reminder);
+    if with_hook.is_none() && route::teammate(&line).is_some() {
+        state.log("prompt-submit-hook", flags.value('t'), 1, "cannot add the hook to this launch");
+    }
+    let line = with_hook.unwrap_or(line);
     run_in_pane(state, &herdr_pane, &line)?;
     if let Some(teammate) = route::teammate(&line)
         && let Err(error) = sidebar::show(&herdr_pane, &teammate)

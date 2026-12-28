@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
 
 use crate::shell;
 use crate::state::State;
@@ -101,15 +103,24 @@ fn parse_launch(line: &str) -> Option<Launch> {
     line[rest_at..].starts_with(" && ").then_some(Launch { cd_at, dir, rest_at })
 }
 
-fn words(command: &str) -> Option<Vec<String>> {
+fn spanned_words(command: &str) -> Option<Vec<(String, Range<usize>)>> {
     let mut words = Vec::new();
-    let mut rest = command.trim_start();
-    while !rest.is_empty() {
-        let (word, length) = shell::read_word(rest)?;
-        words.push(word);
-        rest = rest[length..].trim_start();
+    let mut at = 0;
+    loop {
+        let rest = &command[at..];
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            return Some(words);
+        }
+        let start = at + rest.len() - trimmed.len();
+        let (word, length) = shell::read_word(trimmed)?;
+        words.push((word, start..start + length));
+        at = start + length;
     }
-    Some(words)
+}
+
+fn words(command: &str) -> Option<Vec<String>> {
+    Some(spanned_words(command)?.into_iter().map(|(word, _)| word).collect())
 }
 
 fn flag_value(words: &[String], flag: &str) -> Option<String> {
@@ -138,6 +149,39 @@ pub(crate) fn teammate(line: &str) -> Option<Teammate> {
         team: flag_value(&words, "--team-name"),
         model: flag_value(&words, "--model"),
     })
+}
+
+pub(crate) fn with_prompt_submit_hook(line: &str, hook_command: &str) -> Option<String> {
+    // spanned_words treats a newline as a space, but sh would start a new command there.
+    if line.contains('\n') {
+        return None;
+    }
+    let launch = parse_launch(line)?;
+    let command_at = launch.rest_at + " && ".len();
+    let spanned = spanned_words(&line[command_at..])?;
+    let words: Vec<String> = spanned.iter().map(|(word, _)| word.clone()).collect();
+    flag_value(&words, "--agent-name")?;
+    // With several --settings it is unclear which one Claude Code keeps, so the hook could silently not apply.
+    let settings_flags = words.iter().filter(|word| *word == "--settings").count();
+    if settings_flags > 1 || words.iter().any(|word| word.starts_with("--settings=")) {
+        return None;
+    }
+    let hook = json!({ "hooks": [{ "type": "command", "command": hook_command }] });
+    let Some(flag_at) = words.iter().position(|word| word == "--settings") else {
+        let settings = json!({ "hooks": { "UserPromptSubmit": [hook] } });
+        return Some(format!("{line} --settings {}", shell::quote(&settings.to_string())));
+    };
+    let (value, span) = spanned.get(flag_at + 1)?;
+    let mut settings: Map<String, Value> = serde_json::from_str(value).ok()?;
+    let hooks = settings.entry("hooks").or_insert_with(|| json!({})).as_object_mut()?;
+    hooks.entry("UserPromptSubmit").or_insert_with(|| json!([])).as_array_mut()?.push(hook);
+    let span = command_at + span.start..command_at + span.end;
+    Some(format!(
+        "{}{}{}",
+        &line[..span.start],
+        shell::quote(&Value::Object(settings).to_string()),
+        &line[span.end..]
+    ))
 }
 
 pub(crate) fn reroute(line: &str, registered: &Registered) -> Option<(String, Route)> {
@@ -423,6 +467,102 @@ mod tests {
         );
         assert_eq!(teammate("cd /w && claude --team-name team"), None);
         assert_eq!(teammate("claude --agent-name api"), None);
+    }
+
+    #[test]
+    fn with_prompt_submit_hook_adds_the_hook_to_the_settings_claude_code_passes_a_teammate() {
+        let line =
+            "cd /w && env A=1 claude --agent-name api --settings '{\"teammateMode\":\"tmux\"}' --model haiku";
+
+        assert_eq!(
+            with_prompt_submit_hook(line, "echo hi").as_deref(),
+            Some(
+                "cd /w && env A=1 claude --agent-name api --settings \
+                 '{\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"command\":\"echo hi\",\"type\":\"command\"}]}]},\"teammateMode\":\"tmux\"}' \
+                 --model haiku"
+            )
+        );
+    }
+
+    #[test]
+    fn with_prompt_submit_hook_keeps_the_teammates_own_hooks() {
+        let line =
+            r#"cd /w && claude --agent-name api --settings '{"hooks":{"UserPromptSubmit":[{"hooks":[]}]}}'"#;
+
+        assert_eq!(
+            with_prompt_submit_hook(line, "echo hi").as_deref(),
+            Some(
+                r#"cd /w && claude --agent-name api --settings '{"hooks":{"UserPromptSubmit":[{"hooks":[]},{"hooks":[{"command":"echo hi","type":"command"}]}]}}'"#
+            )
+        );
+    }
+
+    #[test]
+    fn with_prompt_submit_hook_adds_settings_to_a_teammate_launched_without_them() {
+        assert_eq!(
+            with_prompt_submit_hook("cd /w && claude --agent-name api", "echo hi").as_deref(),
+            Some(
+                r#"cd /w && claude --agent-name api --settings '{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"echo hi","type":"command"}]}]}}'"#
+            )
+        );
+    }
+
+    #[test]
+    fn with_prompt_submit_hook_keeps_a_hook_command_with_quotes_intact() {
+        let hook_command = r#"printf '%s\n' 'say "hi"; it's fine'"#;
+        let line = with_prompt_submit_hook(
+            r#"cd /w && claude --agent-name api --settings '{"teammateMode":"tmux"}'"#,
+            hook_command,
+        )
+        .unwrap();
+
+        let words = words(&line["cd /w && ".len()..]).unwrap();
+        let settings: Value = serde_json::from_str(&flag_value(&words, "--settings").unwrap()).unwrap();
+        assert_eq!(settings["teammateMode"], "tmux");
+        assert_eq!(settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"], hook_command);
+    }
+
+    #[test]
+    fn with_prompt_submit_hook_leaves_other_commands_and_settings_it_cannot_read_alone() {
+        assert_eq!(with_prompt_submit_hook("cd /w && env SECRET=1 claude", "echo hi"), None);
+        assert_eq!(with_prompt_submit_hook("claude --agent-name api", "echo hi"), None);
+        assert_eq!(
+            with_prompt_submit_hook("cd /w && claude --agent-name api; rm -rf /tmp/x", "echo hi"),
+            None
+        );
+        assert_eq!(
+            with_prompt_submit_hook("cd /w && claude --agent-name api --settings /etc/s.json", "echo hi"),
+            None
+        );
+        assert_eq!(
+            with_prompt_submit_hook(
+                "cd /w && claude --agent-name api --settings '{}' --settings '{}'",
+                "echo hi"
+            ),
+            None
+        );
+        assert_eq!(
+            with_prompt_submit_hook(
+                "cd /w && claude --agent-name api --settings '{\"hooks\":[]}'",
+                "echo hi"
+            ),
+            None
+        );
+        assert_eq!(
+            with_prompt_submit_hook(
+                "cd /w && claude --agent-name api --settings '{\"hooks\":{\"UserPromptSubmit\":{}}}'",
+                "echo hi"
+            ),
+            None
+        );
+        assert_eq!(
+            with_prompt_submit_hook("cd /w && claude --agent-name api\nrm -rf /tmp/x", "echo hi"),
+            None
+        );
+        assert_eq!(
+            with_prompt_submit_hook("cd /w && claude --agent-name api --settings={}", "echo hi"),
+            None
+        );
     }
 
     #[test]

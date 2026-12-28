@@ -43,7 +43,7 @@ command = "kotarella1110.claude-code-agent-teams.open"
 | `kotarella1110.claude-code-agent-teams.configure` | Opens the arguments passed to `claude` in your editor, in a popup |
 | `kotarella1110.claude-code-agent-teams.doctor` | Checks the setup and lists running leads, in a popup |
 
-Ask the lead something like "Create an agent team with at most two teammates", and the teammates appear to the right of the lead. The plugin appends a short system prompt telling the lead to spawn helpers as named teammates; without a name, Claude Code runs a helper as a background subagent that never gets a pane. A teammate stays idle in its pane after finishing a task so it can take follow-up work with its context intact. The system prompt asks the lead to keep teammates running until you ask it to disband the team or the session ends; the panes close when the lead stops the teammates, including when you exit the lead and choose to stop them. A pane whose teammate fails stays open so you can read the error.
+Ask the lead something like "Create an agent team with at most two teammates", and the teammates appear to the right of the lead. The plugin appends a short system prompt telling the lead to spawn helpers as named teammates; without a name, Claude Code runs a helper as a background subagent that never gets a pane. A teammate stays idle in its pane after finishing a task so it can take follow-up work with its context intact. The system prompt asks the lead to keep teammates running until you ask it to disband the team or the session ends; the panes close when the lead stops the teammates, including when you exit the lead and choose to stop them. A pane whose teammate fails stays open so you can read the error. herdr shows a notification, and since the lead cannot notice a teammate that stopped answering, a `UserPromptSubmit` hook in the lead tells it on your next message.
 
 You can also talk to a teammate in its own pane, or send it review comments from a review pane. Each teammate launched with no settings or with JSON settings gets a `UserPromptSubmit` hook that Claude Code runs only for what you type or paste into its pane, not for messages from the lead. The hook reminds the teammate to tell the lead, through a team message, what you asked before it starts and what it changed when it finishes, so the lead keeps track of work it did not hand out.
 
@@ -65,6 +65,19 @@ When Claude Code renames a teammate to avoid a clash, such as `api-2`, the name 
 
 The first time Claude Code opens a directory, the teammate pane asks whether you trust the folder. Answer it in that pane. Each move is logged in `calls.log` as a `route` entry.
 
+### Teammates in their own worktrees
+
+To let teammates change the same repository side by side, the lead can give a teammate its own git worktree. Before spawning it, the lead runs `<plugin binary> route <teammate-name> --worktree <repository> [--branch <name>] [--base <ref>]`. The branch defaults to the teammate's name.
+
+- The plugin creates the worktree with `herdr worktree create` under `~/.herdr/worktrees/<repository>/<branch>`. herdr opens it as a workspace grouped under the repository's workspace.
+- The workspace is labeled `<lead's workspace>/<teammate-name>`, so you can tell which lead it belongs to even when the repository is not the lead's.
+- Claude Code first splits a pane next to the lead. When the teammate starts, the plugin runs it in the worktree workspace's first pane instead and closes that split.
+- When the lead stops the teammate, the plugin removes the worktree with `herdr worktree remove` and closes its workspace. The branch is never deleted.
+  - It keeps the worktree when it has uncommitted changes or commits that are on no remote, when its branch has an open pull request, when another agent runs in its workspace, or when any of these cannot be checked (for example, `gh` fails).
+  - It says why in a notification and in `calls.log`.
+
+A plugin that starts an agent in every new worktree workspace would start a second Claude Code next to the teammate. While the teammate moves in, the plugin leaves an empty file at `$XDG_STATE_HOME/herdr-claude-code-agent-teams/reserved-worktrees/<worktree path with / replaced by %>`, so such a plugin can skip that workspace.
+
 ### Teammates in the sidebar
 
 When a teammate starts, the plugin reports its name to herdr, so the agent sidebar shows `api` or `reviewer` instead of a row of identical `claude` entries. The name goes away when the teammate exits. The plugin also reports these tokens, which you can put in your own sidebar rows:
@@ -74,6 +87,7 @@ When a teammate starts, the plugin reports its name to herdr, so the agent sideb
 | `$teammate` | The teammate's name |
 | `$team` | The team name |
 | `$model` | The model passed with `--model`, when Claude Code passes one |
+| `$branch` | The branch of the teammate's worktree, when it has one |
 
 Claude Code writes a short summary of what it is doing into the terminal title, and herdr's built-in `terminal_title_stripped` token shows it. To see each Claude's model and current work, add this to herdr's `config.toml`:
 
@@ -89,8 +103,8 @@ Running `bin/herdr-claude-code-agent-teams` directly in a herdr pane works the s
 ## How it works
 
 1. On launch it creates a private state directory, `$XDG_STATE_HOME/herdr-claude-code-agent-teams/<server>/<pane>-<pid>/` (`~/.local/state` when `XDG_STATE_HOME` is unset, mode `0700`), where `<server>` identifies the herdr server and `<pane>` is the pane id with `:` replaced by `_`. Inside it, `bin/tmux` is a symlink to the binary itself, and that directory goes first in `PATH`.
-2. It points `TMUX` at a socket path inside the state directory, sets `TMUX_PANE=%0`, and starts `claude` with `--settings '{"teammateMode":"tmux"}'` and, unless you pass your own, `--append-system-prompt` with the teammate and routing instructions.
-3. When Claude Code calls `tmux split-window` and friends, the same binary runs as tmux, performs the matching `herdr pane` operation, and answers in tmux's format. When it starts a teammate, it adds that hook to the `--settings` JSON in the launch command, keeping any hooks already there, or adds `--settings` when the command has none. A launch whose settings it cannot read starts without the hook, and `calls.log` records that.
+2. It points `TMUX` at a socket path inside the state directory, sets `TMUX_PANE=%0`, and starts `claude` with `--settings` holding `"teammateMode": "tmux"` and the `UserPromptSubmit` hook that passes on teammate failures, and, unless you pass your own, `--append-system-prompt` with the teammate and routing instructions.
+3. When Claude Code calls `tmux split-window` and friends, the same binary runs as tmux, performs the matching `herdr pane` operation, and answers in tmux's format. When it starts a teammate, it adds that hook to the `--settings` JSON in the launch command, keeping any hooks already there, or adds `--settings` when the command has none. A launch whose settings it cannot read starts without the hook, and `calls.log` records that. Claude Code passes the lead's `--settings` on to teammates, so the lead's own hook is dropped from them.
 
 ```mermaid
 flowchart LR

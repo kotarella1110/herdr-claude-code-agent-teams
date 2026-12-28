@@ -14,6 +14,7 @@ use crate::route;
 use crate::shell;
 use crate::sidebar;
 use crate::state::{self, State};
+use crate::worktree::{self, Worktree};
 
 const VERSION: &str = "tmux 3.5a";
 const GLOBAL_FLAGS: &str = "2c:CDdf:hlL:NqS:T:uUvV";
@@ -373,7 +374,7 @@ fn split_window(state: &State, args: &[String]) -> Result<String> {
 
     let finish = || -> Result<String> {
         if !positional.is_empty() && positional != ["cat"] {
-            run_in_pane(state, &new_pane, &command_line(&positional))?;
+            run_in_pane(state, &new_pane, &command_line(&positional), None)?;
         }
         if flags.has('P') {
             return Ok(expand(
@@ -393,13 +394,23 @@ fn command_line(command: &[String]) -> String {
     if let [single] = command { single.clone() } else { shell::join(command) }
 }
 
-fn run_in_pane(state: &State, herdr_pane: &str, line: &str) -> Result<()> {
+fn run_in_pane(state: &State, herdr_pane: &str, line: &str, teammate: Option<&str>) -> Result<()> {
     let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis());
     let script = state.dir().join(format!("run-{}-{millis}.sh", herdr_pane.replace(':', "_")));
+    let herdr_bin = shell::quote(&herdr::bin());
+    let on_failure = teammate.map_or_else(String::new, |name| {
+        format!(
+            "else printf '%s\\t%s\\n' {name} \"$status\" >> {exited}; \
+             {herdr_bin} notification show {title} --body {body} --sound request >/dev/null 2>&1; ",
+            name = shell::quote(name),
+            exited = shell::quote(&state.exited_path().to_string_lossy()),
+            title = shell::quote(&format!("teammate {name} stopped")),
+            body = shell::quote("It exited with an error. Its pane is kept so you can read why; the lead hears of it on your next prompt."),
+        )
+    });
     let body = format!(
-        "rm -f -- \"$0\"\nsh -c {}\nstatus=$?\nif [ \"$status\" -eq 0 ]; then {} pane close {}; fi\nexit \"$status\"\n",
+        "rm -f -- \"$0\"\nsh -c {}\nstatus=$?\nif [ \"$status\" -eq 0 ]; then {herdr_bin} pane close {}; {on_failure}fi\nexit \"$status\"\n",
         shell::quote(line),
-        shell::quote(&herdr::bin()),
         shell::quote(herdr_pane),
     );
     state::write_private(&script, body.as_bytes())?;
@@ -410,11 +421,38 @@ fn run_in_pane(state: &State, herdr_pane: &str, line: &str) -> Result<()> {
     Ok(())
 }
 
+fn move_into_worktree(state: &State, placeholder: &str, worktree: &Worktree) -> Result<String> {
+    let pane = herdr::pane(&worktree.pane)?;
+    let title = state.with_idmap(|idmap| {
+        idmap.move_pane(placeholder, &pane.id, pane.terminal_id.as_deref());
+        idmap.titles.get(&pane.id).cloned()
+    })?;
+    if let Some(title) = title {
+        let _ = herdr::call(&["pane", "rename", &pane.id, &title]);
+    }
+    let _ = herdr::call(&["pane", "close", placeholder]);
+    worktree::release(&worktree.path);
+    Ok(pane.id)
+}
+
 fn respawn_pane(state: &State, args: &[String]) -> Result<String> {
     let (flags, positional) = parse(args, "c:e:kt:")?;
     let herdr_pane = resolve_team_pane(state, flags.value('t'))?.id;
     let line = command_line(&positional);
-    let registered = state.with_idmap(|idmap| idmap.routes.clone())?;
+    let teammate = route::teammate(&line);
+    let worktree = match &teammate {
+        Some(teammate) => state.with_idmap(|idmap| {
+            route::registered_worktree(&idmap.worktrees, &idmap.panes_in_use(), &teammate.name)
+        })?,
+        None => None,
+    };
+    let registered = match &worktree {
+        Some((_, worktree)) => {
+            let name = teammate.as_ref().map_or_else(String::new, |teammate| teammate.name.clone());
+            route::Registered::from([(name, worktree.path.clone())])
+        }
+        None => state.with_idmap(|idmap| idmap.routes.clone())?,
+    };
     let line = match route::reroute(&line, &registered) {
         Some((rerouted, route)) => {
             state.log(
@@ -431,17 +469,53 @@ fn respawn_pane(state: &State, args: &[String]) -> Result<String> {
     // so a per-turn reminder reaches exactly the turns the lead cannot see; a system prompt alone was ignored.
     let reminder = format!("printf '%s\\n' {}", shell::quote(DIRECT_INSTRUCTION_REMINDER));
     let with_hook = route::with_prompt_submit_hook(&line, &reminder);
-    if with_hook.is_none() && route::teammate(&line).is_some() {
+    if with_hook.is_none() && teammate.is_some() {
         state.log("prompt-submit-hook", flags.value('t'), 1, "cannot add the hook to this launch");
     }
     let line = with_hook.unwrap_or(line);
-    run_in_pane(state, &herdr_pane, &line)?;
-    if let Some(teammate) = route::teammate(&line)
-        && let Err(error) = sidebar::show(&herdr_pane, &teammate)
-    {
-        state.log("report-metadata", flags.value('t'), 1, &loggable(&error));
+    // Claude Code has already split a pane next to the lead; the teammate moves into the worktree's own workspace
+    // instead, because a pane cannot be created there before the launch line names the teammate.
+    let pane = match &worktree {
+        Some((name, worktree)) => move_into_worktree(state, &herdr_pane, worktree).unwrap_or_else(|error| {
+            state.log("worktree", flags.value('t'), 1, &loggable(&error));
+            // The teammate still starts in the worktree, from the split pane; point the record there so stopping
+            // the teammate cleans the worktree up.
+            let _ = state.with_idmap(|idmap| {
+                if let Some(recorded) = idmap.worktrees.get_mut(name) {
+                    recorded.pane.clone_from(&herdr_pane);
+                }
+            });
+            worktree::release(&worktree.path);
+            herdr_pane.clone()
+        }),
+        None => herdr_pane,
+    };
+    run_in_pane(state, &pane, &line, teammate.as_ref().map(|teammate| teammate.name.as_str()))?;
+    if let Some(teammate) = &teammate {
+        let branch = worktree.as_ref().map(|(_, worktree)| worktree.branch.as_str());
+        if let Err(error) = sidebar::show(&pane, teammate, branch) {
+            state.log("report-metadata", flags.value('t'), 1, &loggable(&error));
+        }
     }
     Ok(String::new())
+}
+
+fn clean_up_worktree(state: &State, name: &str, worktree: &Worktree, target: Option<&str>) {
+    let other_agents = herdr::panes_in_workspace(&worktree.workspace)
+        .map(|panes| panes.iter().filter(|pane| pane.agent.is_some() && pane.id != worktree.pane).count());
+    let outcome = match worktree::reason_to_keep(worktree, other_agents) {
+        Some(reason) => Err(anyhow!("kept {} because {reason}", worktree.path.display())),
+        None => worktree::remove(worktree).map(|()| format!("removed {}", worktree.path.display())),
+    };
+    match outcome {
+        Ok(message) => state.log("worktree", target, 0, &message),
+        Err(error) => {
+            state.log("worktree", target, 1, &loggable(&error));
+            let title = format!("kept the worktree of teammate {name}");
+            let _ = herdr::call(&["notification", "show", &title, "--body", &format!("{error:#}")]);
+        }
+    }
+    worktree::release(&worktree.path);
 }
 
 fn kill_pane(state: &State, args: &[String]) -> Result<String> {
@@ -452,13 +526,26 @@ fn kill_pane(state: &State, args: &[String]) -> Result<String> {
             if let Some(Target::Pane(tmux_id)) = flags.value('t').map(parse_target)
                 && tmux_id != "%0"
             {
-                state.with_idmap(|idmap| idmap.forget_tmux(tmux_id))?;
+                // A teammate the lead asked to shut down exits by itself and its pane closes before this call.
+                let worktree = state.with_idmap(|idmap| {
+                    let worktree =
+                        idmap.map.get(tmux_id).cloned().and_then(|pane| idmap.take_worktree_in(&pane));
+                    idmap.forget_tmux(tmux_id);
+                    worktree
+                })?;
+                if let Some((name, worktree)) = worktree {
+                    clean_up_worktree(state, &name, &worktree, flags.value('t'));
+                }
             }
             return Err(error);
         }
     };
+    let worktree = state.with_idmap(|idmap| idmap.take_worktree_in(&herdr_pane))?;
     let closed = herdr::call(&["pane", "close", &herdr_pane]);
     state.with_idmap(|idmap| idmap.forget(&herdr_pane))?;
+    if let Some((name, worktree)) = worktree {
+        clean_up_worktree(state, &name, &worktree, flags.value('t'));
+    }
     closed.map(|_| String::new())
 }
 

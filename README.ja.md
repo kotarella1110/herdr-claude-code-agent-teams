@@ -43,7 +43,7 @@ command = "kotarella1110.claude-code-agent-teams.open"
 | `kotarella1110.claude-code-agent-teams.configure` | `claude` に渡す引数を、ポップアップのエディタで開く |
 | `kotarella1110.claude-code-agent-teams.doctor` | 設定を確かめ、動いているリーダーをポップアップに一覧する |
 
-起動したリーダーに「エージェントチームを作って、teammate は 2 人まで」のように頼むと、teammate がリーダーの右側に並ぶ。名前を付けないと Claude Code は手伝い役をペインを持たない普通のサブエージェントとして動かすので、プラグインはリーダーに短いシステムプロンプトを付け、手伝い役を名前付きの teammate として起動させる。teammate は作業を終えても、文脈を持ったまま続きの依頼を受けられるようにペインで待機する。システムプロンプトで、チームの解散を頼まれるかセッションが終わるまで teammate を止めないようリーダーに伝えている。リーダーが teammate を止めるとペインは閉じる。リーダーを終えるときに teammate を止める方を選んだときも同じ。teammate が失敗したときは、原因を読めるようペインを残す。
+起動したリーダーに「エージェントチームを作って、teammate は 2 人まで」のように頼むと、teammate がリーダーの右側に並ぶ。名前を付けないと Claude Code は手伝い役をペインを持たない普通のサブエージェントとして動かすので、プラグインはリーダーに短いシステムプロンプトを付け、手伝い役を名前付きの teammate として起動させる。teammate は作業を終えても、文脈を持ったまま続きの依頼を受けられるようにペインで待機する。システムプロンプトで、チームの解散を頼まれるかセッションが終わるまで teammate を止めないようリーダーに伝えている。リーダーが teammate を止めるとペインは閉じる。リーダーを終えるときに teammate を止める方を選んだときも同じ。teammate が失敗したときは、原因を読めるようペインを残す。herdr の通知で知らせる。リーダーは答えなくなった teammate に気づけないので、次にリーダーへ入力したときに、リーダーの `UserPromptSubmit` フックが伝える。
 
 teammate のペインで直接話しかけたり、レビュー用のペインから指摘を送ったりしてもよい。プラグインは、設定が無いか JSON の設定で起動する teammate に `UserPromptSubmit` フックを付ける。Claude Code はこのフックを、ペインに打ち込んだり貼り付けたりした入力のときだけ動かし、リーダーからのメッセージでは動かさない。フックは、頼まれたことを作業の前に、変えたことを作業の後に、チームのメッセージでリーダーに伝えるよう teammate に念を押す。リーダーは、自分が頼んでいない作業も把握できる。
 
@@ -65,6 +65,19 @@ Claude Code が名前の重複を避けて `api-2` のように番号を付け�
 
 Claude Code で初めて開くディレクトリでは、teammate のペインにフォルダを信頼するかの確認が出るので、そのペインで答える。行き先を変えた記録は `calls.log` に `route` として残る。
 
+### teammate ごとの worktree で動かす
+
+同じリポジトリを teammate に並べて変えさせるには、リーダーが teammate に専用の git worktree を用意できる。teammate を起動する前に、リーダーが `<プラグインのバイナリ> route <teammate の名前> --worktree <リポジトリ> [--branch <名前>] [--base <ref>]` を実行する。ブランチを指定しなければ、teammate の名前を使う。
+
+- プラグインは `herdr worktree create` で、`~/.herdr/worktrees/<リポジトリ>/<ブランチ>` に worktree を作る。herdr はそれを、リポジトリの workspace の下にまとめた workspace として開く
+- workspace の名前は `<リーダーの workspace>/<teammate の名前>` にする。リーダーと別のリポジトリでも、どのリーダーのものか分かる
+- Claude Code はまずリーダーの隣にペインを分ける。teammate が起動するとき、プラグインは代わりに worktree の workspace の最初のペインで teammate を動かし、分けたペインを閉じる
+- リーダーが teammate を止めると、プラグインは `herdr worktree remove` で worktree を消し、workspace を閉じる。ブランチは消さない
+  - 次の場合は worktree を残す：コミットしていない変更がある、どのリモートにも無いコミットがある、ブランチに開いた PR がある、workspace でほかのエージェントが動いている、これらを確かめられない（`gh` が失敗したなど）
+  - 残した理由は、通知と `calls.log` に出す
+
+新しい worktree の workspace ごとにエージェントを起動するプラグインがあると、teammate の隣に Claude Code がもう 1 つ起動してしまう。teammate が移るまでのあいだ、プラグインは `$XDG_STATE_HOME/herdr-claude-code-agent-teams/reserved-worktrees/<worktree のパスの / を % にしたもの>` に空のファイルを置くので、そうしたプラグインはその workspace を飛ばせる。
+
 ### サイドバーに teammate を表示する
 
 teammate が起動すると、プラグインはその名前を herdr に伝える。エージェントのサイドバーには同じ `claude` が並ぶ代わりに、`api` や `reviewer` のような名前が出る。名前は teammate が終了すると消える。あわせて次のトークンも伝えるので、サイドバーの行の設定に使える。
@@ -74,6 +87,7 @@ teammate が起動すると、プラグインはその名前を herdr に伝え�
 | `$teammate` | teammate の名前 |
 | `$team` | チームの名前 |
 | `$model` | `--model` で渡されたモデル（Claude Code が渡した場合だけ） |
+| `$branch` | teammate の worktree のブランチ（worktree がある場合だけ） |
 
 Claude Code は今やっている作業の要約をターミナルのタイトルに書き、herdr の組み込みトークン `terminal_title_stripped` でそれを表示できる。各 Claude のモデルと作業内容を出すには、herdr の `config.toml` に次を足す。
 
@@ -89,7 +103,7 @@ herdr のペインで `bin/herdr-claude-code-agent-teams` を直接実行して�
 ## 仕組み
 
 1. 起動時に、本人だけが読める状態ディレクトリ `$XDG_STATE_HOME/herdr-claude-code-agent-teams/<サーバー>/<ペイン>-<pid>/`（`XDG_STATE_HOME` が未設定なら `~/.local/state`、権限 `0700`）を作る。`<サーバー>` は herdr のサーバーを識別する値、`<ペイン>` はペイン ID の `:` を `_` に置き換えたもの。その中の `bin/tmux` を自分自身へのシンボリックリンクにし、このディレクトリを `PATH` の先頭に置く
-2. `TMUX` を状態ディレクトリ内のソケットのパスに向け、`TMUX_PANE=%0` を設定し、`--settings '{"teammateMode":"tmux"}'` と、自分で渡していなければ teammate の起動と振り分けの指示を書いた `--append-system-prompt` を付けて `claude` を起動する
+2. `TMUX` を状態ディレクトリ内のソケットのパスに向け、`TMUX_PANE=%0` を設定し、`"teammateMode": "tmux"` と teammate の失敗を伝える `UserPromptSubmit` フックを書いた `--settings` と、自分で渡していなければ teammate の起動と振り分けの指示を書いた `--append-system-prompt` を付けて `claude` を起動する
 3. Claude Code が `tmux split-window` などを呼ぶと、同じバイナリが tmux として動き、`herdr pane split` などに置き換えて tmux と同じ形式で答える。teammate を起動するときは、起動コマンドの `--settings` の JSON にそのフックを足す。もともとあるフックは残す。`--settings` が無ければ付け足す。読めない設定で起動する teammate にはフックを付けず、そのことを `calls.log` に残す
 
 ```mermaid

@@ -8,8 +8,11 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
+use crate::herdr;
+use crate::launcher;
 use crate::shell;
 use crate::state::State;
+use crate::worktree;
 
 const MAX_NAME_LENGTH: usize = 64;
 const MAX_CANDIDATES: usize = 50;
@@ -41,7 +44,7 @@ pub(crate) struct Route {
     pub(crate) rule: Rule,
 }
 
-fn is_teammate_name(name: &str) -> bool {
+pub(crate) fn is_teammate_name(name: &str) -> bool {
     name.len() <= MAX_NAME_LENGTH
         && name.chars().next().is_some_and(|first| first.is_ascii_alphanumeric())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -67,6 +70,22 @@ fn find_exact(name: &str, lead_dir: &Path, registered: &Registered) -> Option<(P
     }
     let beside = lead_dir.parent()?.join(name);
     (beside != lead_dir && is_repository(&beside)).then_some((beside, Rule::Beside))
+}
+
+/// The worktree registered for this teammate, unless a teammate is already running in it: a second `api` that
+/// Claude Code renames to `api-2` must not be sent into the pane of the first.
+pub(crate) fn registered_worktree(
+    worktrees: &BTreeMap<String, worktree::Worktree>,
+    panes_in_use: &[&str],
+    name: &str,
+) -> Option<(String, worktree::Worktree)> {
+    let free = |name: &str| {
+        worktrees
+            .get(name)
+            .filter(|worktree| !panes_in_use.contains(&worktree.pane.as_str()))
+            .map(|worktree| (name.to_owned(), worktree.clone()))
+    };
+    free(name).or_else(|| free(without_collision_suffix(name)?))
 }
 
 fn find(name: &str, lead_dir: &Path, registered: &Registered) -> Option<Route> {
@@ -174,7 +193,11 @@ pub(crate) fn with_prompt_submit_hook(line: &str, hook_command: &str) -> Option<
     let (value, span) = spanned.get(flag_at + 1)?;
     let mut settings: Map<String, Value> = serde_json::from_str(value).ok()?;
     let hooks = settings.entry("hooks").or_insert_with(|| json!({})).as_object_mut()?;
-    hooks.entry("UserPromptSubmit").or_insert_with(|| json!([])).as_array_mut()?.push(hook);
+    let prompt_submit = hooks.entry("UserPromptSubmit").or_insert_with(|| json!([])).as_array_mut()?;
+    // Claude Code passes the lead's --settings on to each teammate; the lead's notices are not the teammate's.
+    let lead_notices = format!(" {}", launcher::LEAD_NOTICES);
+    prompt_submit.retain(|entry| !entry.to_string().contains(&lead_notices));
+    prompt_submit.push(hook);
     let span = command_at + span.start..command_at + span.end;
     Some(format!(
         "{}{}{}",
@@ -202,8 +225,8 @@ pub(crate) fn reroute(line: &str, registered: &Registered) -> Option<(String, Ro
 
 pub(crate) fn register(args: &[String]) -> ExitCode {
     match register_route(args) {
-        Ok((name, dir)) => {
-            println!("teammate {name} will start in {}", dir.display());
+        Ok(message) => {
+            println!("{message}");
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -213,15 +236,51 @@ pub(crate) fn register(args: &[String]) -> ExitCode {
     }
 }
 
-fn register_route(args: &[String]) -> Result<(String, PathBuf)> {
-    let [name, dir] = args else {
-        bail!("usage: herdr-claude-code-agent-teams route <teammate-name> <directory>");
+const USAGE: &str = "usage: herdr-claude-code-agent-teams route <teammate-name> <directory>\n       \
+     herdr-claude-code-agent-teams route <teammate-name> --worktree <repository> [--branch <name>] [--base <ref>]";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Destination<'a> {
+    Directory(&'a str),
+    Worktree { repository: &'a str, branch: Option<&'a str>, base: Option<&'a str> },
+}
+
+fn parse_route_args(args: &[String]) -> Result<(&str, Destination<'_>)> {
+    let Some((name, rest)) = args.split_first() else {
+        bail!(USAGE);
     };
     if !is_teammate_name(name) {
         bail!(
             "{name:?} is not a teammate name; use up to {MAX_NAME_LENGTH} letters, digits, hyphens and underscores"
         );
     }
+    let destination = match rest {
+        [dir] if !dir.starts_with("--") => Destination::Directory(dir),
+        [flag, repository, options @ ..] if flag == "--worktree" && !repository.starts_with('-') => {
+            let (mut branch, mut base) = (None, None);
+            let mut options = options.iter();
+            while let Some(option) = options.next() {
+                let slot = match option.as_str() {
+                    "--branch" => &mut branch,
+                    "--base" => &mut base,
+                    _ => bail!(USAGE),
+                };
+                *slot = Some(
+                    options
+                        .next()
+                        .map(String::as_str)
+                        .filter(|value| !value.starts_with('-'))
+                        .context(USAGE)?,
+                );
+            }
+            Destination::Worktree { repository, branch, base }
+        }
+        _ => bail!(USAGE),
+    };
+    Ok((name, destination))
+}
+
+fn existing_dir(dir: &str) -> Result<PathBuf> {
     let dir = fs::canonicalize(dir).with_context(|| format!("{dir} is not an existing directory"))?;
     if !dir.is_dir() {
         bail!("{} is not a directory", dir.display());
@@ -229,10 +288,60 @@ fn register_route(args: &[String]) -> Result<(String, PathBuf)> {
     if dir.to_str().is_none() {
         bail!("{} is not valid UTF-8", dir.display());
     }
+    Ok(dir)
+}
+
+fn lead_workspace_label(state: &State) -> Result<String> {
+    let leader = state.with_idmap(|idmap| idmap.leader().map(str::to_owned))?.context("no team lead")?;
+    let tab = herdr::pane(&leader)?.tab_id;
+    let workspace = tab.split(':').next().unwrap_or(&tab).to_owned();
+    let response = herdr::call(&["workspace", "get", &workspace])?;
+    Ok(response
+        .pointer("/result/workspace/label")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&workspace)
+        .to_owned())
+}
+
+fn register_route(args: &[String]) -> Result<String> {
+    let (name, destination) = parse_route_args(args)?;
     let state =
         State::from_env().context("run this from the Bash tool of a team lead started by this plugin")?;
-    state.with_idmap(|idmap| idmap.routes.insert(name.clone(), dir.clone()))?;
-    Ok((name.clone(), dir))
+    if state.with_idmap(|idmap| idmap.worktrees.contains_key(name))? {
+        bail!(
+            "teammate {name} already has a worktree; it is removed when that teammate stops, so pick another name"
+        );
+    }
+    match destination {
+        Destination::Directory(dir) => {
+            let dir = existing_dir(dir)?;
+            state.with_idmap(|idmap| idmap.routes.insert(name.to_owned(), dir.clone()))?;
+            Ok(format!("teammate {name} will start in {}", dir.display()))
+        }
+        Destination::Worktree { repository, branch, base } => {
+            let repository = existing_dir(repository)?;
+            if !is_repository(&repository) {
+                bail!("{} is not the top of a git repository", repository.display());
+            }
+            let label = format!("{}/{name}", lead_workspace_label(&state)?);
+            let request = worktree::Request {
+                name,
+                repository: &repository,
+                branch: branch.unwrap_or(name),
+                base,
+                label: &label,
+            };
+            let created = worktree::create(&request)?;
+            let message = format!(
+                "teammate {name} will start in a new worktree at {} on branch {}, in the herdr workspace {label}; \
+                 it is removed when the teammate stops unless it has uncommitted or unpushed work or an open pull request",
+                created.path.display(),
+                created.branch
+            );
+            state.with_idmap(|idmap| idmap.worktrees.insert(name.to_owned(), created))?;
+            Ok(message)
+        }
+    }
 }
 
 fn repositories_in(dir: &Path) -> Vec<String> {
@@ -275,7 +384,11 @@ pub(crate) fn hint(lead_dir: &Path, launcher: &Path) -> String {
         "Teammates you spawn start in your working directory, so they read its CLAUDE.md and skills. \
          To have a teammate start in another directory, such as another repository, run \
          `{command} <teammate-name> <directory>` with the Bash tool before spawning it, \
-         then spawn the teammate with exactly that name.{nearby} \
+         then spawn the teammate with exactly that name. \
+         To give a teammate its own git worktree instead, run \
+         `{command} <teammate-name> --worktree <repository> [--branch <name>] [--base <ref>]`; \
+         it opens in a herdr workspace named after yours and is removed when the teammate stops, \
+         unless it has uncommitted or unpushed work or an open pull request.{nearby} \
          When work spans repositories, give each repository its own teammate."
     )
 }
@@ -505,6 +618,91 @@ mod tests {
                 r#"cd /w && claude --agent-name api --settings '{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"echo hi","type":"command"}]}]}}'"#
             )
         );
+    }
+
+    #[test]
+    fn parse_route_args_reads_a_directory_or_a_worktree_with_its_options() {
+        let args = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_route_args(&args(&["api", "/src/api"])).unwrap(),
+            ("api", Destination::Directory("/src/api"))
+        );
+        assert_eq!(
+            parse_route_args(&args(&[
+                "api",
+                "--worktree",
+                "/src/api",
+                "--base",
+                "main",
+                "--branch",
+                "team/api"
+            ]))
+            .unwrap(),
+            (
+                "api",
+                Destination::Worktree {
+                    repository: "/src/api",
+                    branch: Some("team/api"),
+                    base: Some("main")
+                }
+            )
+        );
+        assert_eq!(
+            parse_route_args(&args(&["api", "--worktree", "/src/api"])).unwrap(),
+            ("api", Destination::Worktree { repository: "/src/api", branch: None, base: None })
+        );
+    }
+
+    #[test]
+    fn parse_route_args_rejects_bad_names_and_unknown_or_incomplete_options() {
+        let args = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+
+        assert!(parse_route_args(&args(&["../x", "/src/api"])).is_err());
+        assert!(parse_route_args(&args(&["api"])).is_err());
+        assert!(parse_route_args(&args(&["api", "--worktree"])).is_err());
+        assert!(parse_route_args(&args(&["api", "--worktree", "/src/api", "--branch"])).is_err());
+        assert!(parse_route_args(&args(&["api", "--worktree", "/src/api", "--force", "x"])).is_err());
+        assert!(parse_route_args(&args(&["api", "/src/api", "extra"])).is_err());
+        assert!(parse_route_args(&args(&["api", "--worktree", "/src/api", "--branch", "--force"])).is_err());
+    }
+
+    #[test]
+    fn registered_worktree_falls_back_to_the_name_without_claude_codes_collision_suffix() {
+        let worktree = worktree::Worktree {
+            path: PathBuf::from("/wt/api"),
+            branch: "api".into(),
+            workspace: "w2".into(),
+            pane: "w2:p1".into(),
+        };
+        let worktrees = BTreeMap::from([("api".to_owned(), worktree.clone())]);
+
+        assert_eq!(registered_worktree(&worktrees, &[], "api-2"), Some(("api".to_owned(), worktree)));
+        assert_eq!(registered_worktree(&worktrees, &[], "web"), None);
+    }
+
+    #[test]
+    fn registered_worktree_skips_a_worktree_a_teammate_is_already_running_in() {
+        let worktree = worktree::Worktree {
+            path: PathBuf::from("/wt/api"),
+            branch: "api".into(),
+            workspace: "w2".into(),
+            pane: "w2:p1".into(),
+        };
+        let worktrees = BTreeMap::from([("api".to_owned(), worktree)]);
+
+        assert_eq!(registered_worktree(&worktrees, &["w2:p1"], "api-2"), None);
+        assert_eq!(registered_worktree(&worktrees, &["w2:p1"], "api"), None);
+    }
+
+    #[test]
+    fn with_prompt_submit_hook_drops_the_lead_notices_hook_the_teammate_inherits() {
+        let line = r#"cd /w && claude --agent-name api --settings '{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"/bin/x lead-notices","type":"command"}]}]}}'"#;
+
+        let line = with_prompt_submit_hook(line, "echo hi").unwrap();
+
+        assert!(!line.contains("lead-notices"), "{line}");
+        assert!(line.contains(r#"{"command":"echo hi","type":"command"}"#), "{line}");
     }
 
     #[test]

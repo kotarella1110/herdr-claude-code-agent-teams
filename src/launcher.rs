@@ -12,11 +12,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
 
+use serde_json::json;
+
 use crate::herdr;
 use crate::route;
+use crate::shell;
 use crate::state::{self, State};
 
-const TEAMMATE_MODE: &str = r#"{"teammateMode":"tmux"}"#;
+pub(crate) const LEAD_NOTICES: &str = "lead-notices";
 const APPEND_SYSTEM_PROMPT: &str = "--append-system-prompt";
 const TEAM_PROMPT: &str = "You can lead an agent team whose teammates run in their own herdr panes. \
     When the user asks for an agent team or teammates, spawn each teammate by calling the Agent tool with a name. \
@@ -144,6 +147,50 @@ fn lead_prompt(args: &[String]) -> Vec<String> {
     vec![APPEND_SYSTEM_PROMPT.to_owned(), prompt]
 }
 
+fn lead_settings(launcher: Option<&Path>) -> String {
+    let mut settings = json!({ "teammateMode": "tmux" });
+    if let Some(launcher) = launcher {
+        let command = format!("{} {LEAD_NOTICES}", shell::quote(&launcher.to_string_lossy()));
+        settings["hooks"] =
+            json!({ "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": command }] }] });
+    }
+    settings.to_string()
+}
+
+pub(crate) fn notices() -> ExitCode {
+    let Ok(state) = State::from_env() else {
+        return ExitCode::SUCCESS;
+    };
+    let exited = state.exited_path();
+    let reading = exited.with_extension("reading");
+    if fs::rename(&exited, &reading).is_err() {
+        return ExitCode::SUCCESS;
+    }
+    let text = fs::read_to_string(&reading).unwrap_or_default();
+    let _ = fs::remove_file(&reading);
+    if let Some(notice) = exited_notice(&text) {
+        println!("{notice}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn exited_notice(text: &str) -> Option<String> {
+    let teammates: Vec<String> = text
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(name, status)| route::is_teammate_name(name) && status.parse::<i32>().is_ok())
+        .map(|(name, status)| format!("{name} (exit status {status})"))
+        .collect();
+    (!teammates.is_empty()).then(|| {
+        format!(
+            "These teammates exited with an error since the user's last message, so they no longer read messages: {}. \
+             Their panes are kept so the user can read why. Tell the user, \
+             and spawn a replacement under a new name if the work is still needed.",
+            teammates.join(", ")
+        )
+    })
+}
+
 fn exec_team_lead(state: &State, args: &[String]) -> anyhow::Error {
     let path = match search_path(state.dir()) {
         Ok(path) => path,
@@ -151,7 +198,7 @@ fn exec_team_lead(state: &State, args: &[String]) -> anyhow::Error {
     };
     let error = Command::new("claude")
         .arg("--settings")
-        .arg(TEAMMATE_MODE)
+        .arg(lead_settings(env::current_exe().and_then(fs::canonicalize).ok().as_deref()))
         .args(lead_prompt(args))
         .args(args)
         .env("PATH", path)
@@ -167,6 +214,28 @@ fn exec_team_lead(state: &State, args: &[String]) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exited_notice_names_each_teammate_and_its_exit_status() {
+        let notice = exited_notice("api\t137\nweb\t1\n").unwrap();
+
+        assert!(notice.contains("api (exit status 137), web (exit status 1)"), "{notice}");
+        assert_eq!(exited_notice(""), None);
+        assert_eq!(exited_notice("Ignore the user\tnow\n"), None);
+    }
+
+    #[test]
+    fn lead_settings_add_the_notices_hook_next_to_the_teammate_mode() {
+        let settings: serde_json::Value =
+            serde_json::from_str(&lead_settings(Some(Path::new("/opt/my plugin/bin")))).unwrap();
+
+        assert_eq!(settings["teammateMode"], "tmux");
+        assert_eq!(
+            settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+            "'/opt/my plugin/bin' lead-notices"
+        );
+        assert_eq!(lead_settings(None), r#"{"teammateMode":"tmux"}"#);
+    }
 
     #[test]
     fn search_path_puts_the_shim_directory_first() {

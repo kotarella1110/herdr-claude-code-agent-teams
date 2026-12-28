@@ -11,6 +11,8 @@ use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::worktree::Worktree;
+
 pub(crate) const ENV: &str = "HERDR_CLAUDE_CODE_AGENT_TEAMS_STATE";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +26,8 @@ pub(crate) struct IdMap {
     pub(crate) routes: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub(crate) terminals: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) worktrees: BTreeMap<String, Worktree>,
 }
 
 impl IdMap {
@@ -35,6 +39,7 @@ impl IdMap {
             titles: BTreeMap::new(),
             routes: BTreeMap::new(),
             terminals: terminal_id.map(|terminal| ("%0".into(), terminal.into())).into_iter().collect(),
+            worktrees: BTreeMap::new(),
         }
     }
 
@@ -77,6 +82,31 @@ impl IdMap {
         if let Some(title) = self.titles.remove(&previous) {
             self.titles.insert(pane_id.into(), title);
         }
+    }
+
+    pub(crate) fn move_pane(&mut self, from: &str, to: &str, terminal_id: Option<&str>) {
+        let tmux_ids: Vec<String> = self
+            .map
+            .iter()
+            .filter(|(_, mapped)| *mapped == from)
+            .map(|(tmux_id, _)| tmux_id.clone())
+            .collect();
+        for tmux_id in tmux_ids {
+            self.relocate(&tmux_id, to);
+            match terminal_id {
+                Some(terminal) => self.terminals.insert(tmux_id, terminal.into()),
+                None => self.terminals.remove(&tmux_id),
+            };
+        }
+    }
+
+    pub(crate) fn take_worktree_in(&mut self, pane_id: &str) -> Option<(String, Worktree)> {
+        let name = self.worktrees.iter().find(|(_, worktree)| worktree.pane == pane_id)?.0.clone();
+        self.worktrees.remove_entry(&name)
+    }
+
+    pub(crate) fn panes_in_use(&self) -> Vec<&str> {
+        self.map.iter().filter(|(id, _)| id.starts_with('%')).map(|(_, pane)| pane.as_str()).collect()
     }
 
     pub(crate) fn owns_terminal(&self, terminal_id: &str) -> bool {
@@ -133,6 +163,10 @@ impl State {
 
     fn lock_path(&self) -> PathBuf {
         self.dir.join("idmap.lock")
+    }
+
+    pub(crate) fn exited_path(&self) -> PathBuf {
+        self.dir.join("exited")
     }
 
     fn log_path(&self) -> PathBuf {
@@ -195,6 +229,16 @@ fn open_private(path: &Path) -> Result<File> {
         .with_context(|| path.display().to_string())
 }
 
+pub(crate) fn create_private(path: &Path, contents: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| path.display().to_string())?;
+    file.write_all(contents).with_context(|| path.display().to_string())
+}
+
 pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
@@ -224,6 +268,19 @@ pub(crate) mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn move_pane_points_the_tmux_id_title_and_terminal_at_the_new_pane() {
+        let mut idmap = IdMap::new("w1:p1", "w1:t1", Some("term_1"));
+        let tmux_id = idmap.pane_alias("w1:p2", Some("term_2"));
+        idmap.titles.insert("w1:p2".into(), "api".into());
+
+        idmap.move_pane("w1:p2", "w2:p1", Some("term_9"));
+
+        assert_eq!(idmap.map.get(&tmux_id).map(String::as_str), Some("w2:p1"));
+        assert_eq!(idmap.titles.get("w2:p1").map(String::as_str), Some("api"));
+        assert_eq!(idmap.terminals.get(&tmux_id).map(String::as_str), Some("term_9"));
     }
 
     #[test]
